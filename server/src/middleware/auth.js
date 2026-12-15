@@ -31,23 +31,25 @@ function extractToken(req, cookieName) {
   return null;
 }
 
+function cookieOptions() {
+  const isProd = process.env.NODE_ENV === 'production';
+  return {
+    httpOnly: true,
+    sameSite: isProd ? 'none' : 'lax',
+    secure: isProd,
+    path: '/',
+  };
+}
+
 export function setAuthCookie(res, name, token, maxAgeMs) {
   res.cookie(name, token, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
+    ...cookieOptions(),
     maxAge: maxAgeMs,
-    path: '/',
   });
 }
 
 export function clearAuthCookie(res, name) {
-  res.clearCookie(name, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
-    path: '/',
-  });
+  res.clearCookie(name, cookieOptions());
 }
 
 export async function requireAdmin(req, res, next) {

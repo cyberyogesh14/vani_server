@@ -72,9 +72,17 @@ export function createApp() {
     })
   );
   app.use(compression({ threshold: 1024 }));
+  const allowedOrigins = process.env.CLIENT_URL
+    ? process.env.CLIENT_URL.split(',').map((s) => s.trim()).filter(Boolean)
+    : null;
   app.use(
     cors({
-      origin: process.env.CLIENT_URL ? process.env.CLIENT_URL.split(',') : '*',
+      origin: (origin, callback) => {
+        if (!origin || !allowedOrigins || allowedOrigins.includes(origin)) {
+          return callback(null, true);
+        }
+        return callback(null, false);
+      },
       credentials: true,
     })
   );
