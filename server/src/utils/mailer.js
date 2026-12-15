@@ -201,13 +201,8 @@ export async function sendOtpEmail({ to, name, otp, purpose, expiryMinutes = 10 
 /**
  * Sends an order confirmation email when a customer places an order.
  */
-export async function sendOrderConfirmationEmail(order) {
-  if (!order?.email) return null;
-  const itemsText = (order.items || [])
-    .map((item) => `- ${item.name} (Size ${item.size}) x ${item.qty}: ${formatInr(item.price * item.qty)}`)
-    .join('\n');
-
-  const itemsHtml = (order.items || [])
+function renderOrderItemsHtml(order) {
+  return (order.items || [])
     .map(
       (item) => `
       <tr>
@@ -220,11 +215,20 @@ export async function sendOrderConfirmationEmail(order) {
       </tr>`
     )
     .join('');
+}
 
-  const paymentLabel =
-    order.paymentStatus === 'paid' && order.razorpayPaymentId
-      ? `${order.paymentMethod} · Paid (${order.razorpayPaymentId})`
-      : order.paymentMethod;
+function renderOrderItemsText(order) {
+  return (order.items || [])
+    .map((item) => `- ${item.name} (Size ${item.size}) x ${item.qty}: ${formatInr(item.price * item.qty)}`)
+    .join('\n');
+}
+
+export async function sendOrderConfirmationEmail(order) {
+  if (!order?.email) return null;
+  const itemsText = renderOrderItemsText(order);
+  const itemsHtml = renderOrderItemsHtml(order);
+
+  const paymentLabel = order.paymentMethod;
 
   const subject = `Order ${order.orderNumber} received — Vani Garments`;
   const text = [
@@ -263,6 +267,123 @@ export async function sendOrderConfirmationEmail(order) {
     text,
     html,
     previewLog: `[ORDER CONFIRMATION DEV PREVIEW] To: ${order.email} | Order: ${order.orderNumber}`,
+  });
+}
+
+export async function sendUpiOrderPendingEmail(order) {
+  if (!order?.email) return null;
+  const subject = `Order ${order.orderNumber} submitted — payment verification pending`;
+  const text = [
+    `Hello ${order.customerName},`,
+    '',
+    `We received your order ${order.orderNumber} with UPI payment details.`,
+    `UPI Transaction ID / UTR: ${order.transactionId || 'N/A'}`,
+    `Amount: ${formatInr(order.total)}`,
+    '',
+    'Your payment will be manually verified by our team after checking the actual UPI transaction.',
+    'You will receive another email once payment is verified or if we need action from you.',
+  ].join('\n');
+
+  const html = wrapEmailLayout({
+    eyebrow: `Vani Garments · ${order.orderNumber}`,
+    heading: 'Payment verification pending',
+    bodyHtml: `
+      <p style="margin:0 0 16px;font-size:14px;line-height:1.7;">
+        Hello ${escapeHtml(order.customerName)}, we received your order <strong>${escapeHtml(order.orderNumber)}</strong> and your UPI payment details.
+      </p>
+      <div style="background:#f6efec;border:1px solid #e9dfdf;border-radius:4px;padding:14px 16px;font-size:13px;line-height:1.8;">
+        <div><strong>Amount:</strong> ${escapeHtml(formatInr(order.total))}</div>
+        <div><strong>UPI Transaction ID / UTR:</strong> ${escapeHtml(order.transactionId || 'N/A')}</div>
+        <div><strong>Status:</strong> Pending manual verification</div>
+      </div>
+      <p style="margin:16px 0 0;font-size:13px;line-height:1.7;color:#6b5a60;">
+        Our team will verify the payment in our UPI account before confirming the order. A submitted UTR or screenshot is not treated as automatic proof of payment.
+      </p>
+    `,
+  });
+
+  return sendEmail({
+    to: order.email,
+    subject,
+    text,
+    html,
+    previewLog: `[UPI PENDING DEV PREVIEW] To: ${order.email} | Order: ${order.orderNumber} | UTR: ${order.transactionId}`,
+  });
+}
+
+export async function sendPaymentVerifiedEmail(order) {
+  if (!order?.email) return null;
+  const subject = `Payment verified — Order ${order.orderNumber} confirmed`;
+  const text = [
+    `Hello ${order.customerName},`,
+    '',
+    `Your UPI payment for order ${order.orderNumber} has been verified.`,
+    `Amount: ${formatInr(order.total)}`,
+    `Transaction ID / UTR: ${order.transactionId || 'N/A'}`,
+    '',
+    'Your order is now confirmed and will be processed by our team.',
+  ].join('\n');
+  const html = wrapEmailLayout({
+    eyebrow: `Vani Garments · ${order.orderNumber}`,
+    heading: 'Payment verified',
+    bodyHtml: `
+      <p style="margin:0 0 16px;font-size:14px;line-height:1.7;">
+        Hello ${escapeHtml(order.customerName)}, your UPI payment has been manually verified.
+      </p>
+      <div style="background:#f6efec;border:1px solid #e9dfdf;border-radius:4px;padding:14px 16px;font-size:13px;line-height:1.8;">
+        <div><strong>Order:</strong> ${escapeHtml(order.orderNumber)}</div>
+        <div><strong>Amount:</strong> ${escapeHtml(formatInr(order.total))}</div>
+        <div><strong>Transaction ID / UTR:</strong> ${escapeHtml(order.transactionId || 'N/A')}</div>
+        <div><strong>Order status:</strong> Confirmed</div>
+      </div>
+      <p style="margin:16px 0 0;font-size:13px;line-height:1.7;">Your order is now confirmed and will be processed.</p>
+    `,
+  });
+  return sendEmail({
+    to: order.email,
+    subject,
+    text,
+    html,
+    previewLog: `[PAYMENT VERIFIED DEV PREVIEW] To: ${order.email} | Order: ${order.orderNumber}`,
+  });
+}
+
+export async function sendPaymentRejectedEmail(order) {
+  if (!order?.email) return null;
+  const reason = order.paymentRejectionReason || 'We could not verify this payment in our UPI account.';
+  const subject = `Payment could not be verified — Order ${order.orderNumber}`;
+  const text = [
+    `Hello ${order.customerName},`,
+    '',
+    `We could not verify your UPI payment for order ${order.orderNumber}.`,
+    `Reason: ${reason}`,
+    `Transaction ID / UTR: ${order.transactionId || 'N/A'}`,
+    '',
+    'Next steps: please contact support with your payment reference, or place a new order and submit the correct UTR after paying.',
+  ].join('\n');
+  const html = wrapEmailLayout({
+    eyebrow: `Vani Garments · ${order.orderNumber}`,
+    heading: 'Payment not verified',
+    bodyHtml: `
+      <p style="margin:0 0 16px;font-size:14px;line-height:1.7;">
+        Hello ${escapeHtml(order.customerName)}, we could not verify the UPI payment for order <strong>${escapeHtml(order.orderNumber)}</strong>.
+      </p>
+      <div style="background:#fff6f6;border:1px solid #efd6d6;border-radius:4px;padding:14px 16px;font-size:13px;line-height:1.8;">
+        <div><strong>Reason:</strong> ${escapeHtml(reason)}</div>
+        <div><strong>Transaction ID / UTR:</strong> ${escapeHtml(order.transactionId || 'N/A')}</div>
+        <div><strong>Amount:</strong> ${escapeHtml(formatInr(order.total))}</div>
+      </div>
+      <p style="margin:16px 0 0;font-size:13px;line-height:1.7;">
+        Next steps: contact support with your payment reference, or place a new order and submit the correct UTR after completing payment.
+      </p>
+    `,
+  });
+  return sendEmail({
+    to: order.email,
+    subject,
+    text,
+    html,
+    previewLog: `[PAYMENT REJECTED DEV PREVIEW] To: ${order.email} | Order: ${order.orderNumber}`,
   });
 }
 

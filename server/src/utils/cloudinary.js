@@ -63,14 +63,68 @@ export async function uploadProductImage(buffer) {
 }
 
 /**
- * Deletes an uploaded product image from Cloudinary if configured.
+ * Uploads a payment screenshot to Cloudinary (private/authenticated asset).
  */
-export async function deleteProductImage(publicId) {
+export async function uploadPaymentScreenshot(buffer, filename = 'payment-proof') {
+  configureCloudinary();
+
+  return new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(
+      {
+        folder: 'bloom-and-blush/payment-proofs',
+        resource_type: 'image',
+        type: 'authenticated',
+        use_filename: true,
+        unique_filename: true,
+        filename_override: filename,
+        transformation: [
+          { width: 1600, crop: 'limit', quality: 'auto', fetch_format: 'auto' },
+        ],
+      },
+      (err, result) => {
+        if (err) return reject(err);
+        return resolve({
+          url: result.secure_url,
+          publicId: result.public_id,
+        });
+      }
+    );
+    stream.end(buffer);
+  });
+}
+
+/**
+ * Generates a short-lived signed URL for an authenticated payment screenshot.
+ */
+export function getSignedPaymentScreenshotUrl(publicId, ttlSeconds = 300) {
+  if (!publicId || !isCloudinaryConfigured()) return '';
+  configureCloudinary();
+  const expiresAt = Math.floor(Date.now() / 1000) + ttlSeconds;
+  return cloudinary.url(publicId, {
+    resource_type: 'image',
+    type: 'authenticated',
+    sign_url: true,
+    secure: true,
+    expires_at: expiresAt,
+  });
+}
+
+/**
+ * Deletes an uploaded Cloudinary asset if configured.
+ */
+export async function deleteCloudinaryAsset(publicId, { type = 'upload', resourceType = 'image' } = {}) {
   if (!publicId || !isCloudinaryConfigured()) return;
   try {
     configureCloudinary();
-    await cloudinary.uploader.destroy(publicId);
+    await cloudinary.uploader.destroy(publicId, { type, resource_type: resourceType });
   } catch (err) {
     console.warn('Cloudinary cleanup failed:', err.message);
   }
+}
+
+/**
+ * Deletes an uploaded product image from Cloudinary if configured.
+ */
+export async function deleteProductImage(publicId) {
+  return deleteCloudinaryAsset(publicId);
 }

@@ -19,6 +19,16 @@ export function calculateOrderAmounts(subtotal) {
   };
 }
 
+export function normalizeTransactionId(value) {
+  return String(value || '').trim().toUpperCase();
+}
+
+export function isValidTransactionId(value) {
+  const id = normalizeTransactionId(value);
+  // UPI UTRs are commonly 12 digits; some providers issue alphanumeric refs.
+  return /^[A-Z0-9-]{8,40}$/.test(id);
+}
+
 export function validateDeliveryDetails(body = {}) {
   const { customerName, email, phone, address, city, items } = body;
   if (!customerName?.trim() || !email?.trim() || !phone?.trim() || !address?.trim() || !city?.trim()) {

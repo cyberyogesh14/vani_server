@@ -1,22 +1,24 @@
 import express from 'express';
+import multer from 'multer';
 import Order, { sanitizeOrderForCustomer } from '../models/Order.js';
-import PaymentSession from '../models/PaymentSession.js';
 import Product from '../models/Product.js';
 import { optionalCustomer, requireAdmin } from '../middleware/auth.js';
 import { orderRateLimit } from '../middleware/rateLimit.js';
 import { restoreOrderStock } from '../utils/productStock.js';
-import { sendOrderConfirmationEmail, sendOrderStatusEmail } from '../utils/mailer.js';
-import { notifyAdminOfNewOrder } from '../services/whatsappService.js';
-import { invalidateCachePrefix } from '../utils/cache.js';
 import {
-  createRazorpayOrder,
-  getRazorpayConfig,
-  verifyRazorpaySignature,
-  verifyRazorpayWebhookSignature,
-} from '../utils/razorpay.js';
+  sendOrderConfirmationEmail,
+  sendOrderStatusEmail,
+  sendPaymentRejectedEmail,
+  sendPaymentVerifiedEmail,
+  sendUpiOrderPendingEmail,
+} from '../utils/mailer.js';
+import { invalidateCachePrefix } from '../utils/cache.js';
+import { deleteCloudinaryAsset, getSignedPaymentScreenshotUrl, uploadPaymentScreenshot } from '../utils/cloudinary.js';
 import {
   deductStockAtomic,
   generateOrderNumber,
+  isValidTransactionId,
+  normalizeTransactionId,
   prepareOrderSummary,
   rollbackStockDeductions,
   validateDeliveryDetails,
@@ -24,266 +26,52 @@ import {
 
 const router = express.Router();
 
-async function finalizeRazorpayOrder({ razorpayOrderId, razorpayPaymentId, razorpaySignature = '' }) {
-  const existingOrder = await Order.findOne({ razorpayOrderId });
-  if (existingOrder) {
-    return { order: existingOrder, alreadyFinalized: true };
-  }
+const PAYMENT_SCREENSHOT_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/avif',
+]);
 
-  const session = await PaymentSession.findOneAndUpdate(
-    { razorpayOrderId, status: { $in: ['created', 'failed'] } },
-    { $set: { status: 'processing', razorpayPaymentId } },
-    { new: true }
-  );
-
-  if (!session) {
-    const currentSession = await PaymentSession.findOne({ razorpayOrderId });
-    if (!currentSession) {
-      const err = new Error('Payment session not found or expired.');
-      err.status = 404;
-      throw err;
+const paymentScreenshotUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (!PAYMENT_SCREENSHOT_MIME_TYPES.has(file.mimetype)) {
+      return cb(new Error('Payment screenshot must be a JPG, PNG, WebP, or AVIF image.'));
     }
-    if (currentSession.status === 'paid' && currentSession.orderId) {
-      const paidOrder = await Order.findById(currentSession.orderId);
-      if (paidOrder) return { order: paidOrder, alreadyFinalized: true };
+    return cb(null, true);
+  },
+});
+
+function parseItemsPayload(rawItems) {
+  if (Array.isArray(rawItems)) return rawItems;
+  if (typeof rawItems === 'string') {
+    try {
+      const parsed = JSON.parse(rawItems);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
     }
-    if (currentSession.status === 'processing') {
-      await new Promise((resolve) => setTimeout(resolve, 350));
-      const raceOrder = await Order.findOne({ razorpayOrderId });
-      if (raceOrder) return { order: raceOrder, alreadyFinalized: true };
-      const err = new Error('Your payment is currently being confirmed. Please check your orders in a moment.');
-      err.status = 409;
-      throw err;
-    }
-    const err = new Error('Unable to finalize payment session.');
-    err.status = 400;
-    throw err;
   }
-
-  let appliedDeductions = [];
-  try {
-    appliedDeductions = await deductStockAtomic(Product, session.items);
-  } catch (stockErr) {
-    await PaymentSession.updateOne({ _id: session._id }, { $set: { status: 'failed' } });
-    const err = new Error(
-      `${stockErr.message} If your payment was debited, please contact support with reference ${razorpayPaymentId}.`
-    );
-    err.status = stockErr.status || 409;
-    throw err;
-  }
-
-  let order;
-  try {
-    order = await Order.create({
-      orderNumber: session.orderNumber,
-      customerId: session.customerId || null,
-      customerName: session.customerName,
-      email: session.email,
-      phone: session.phone,
-      address: session.address,
-      city: session.city,
-      paymentMethod: 'Razorpay',
-      paymentStatus: 'paid',
-      razorpayOrderId,
-      razorpayPaymentId,
-      razorpaySignature,
-      paidAt: new Date(),
-      promoCode: session.promoCode,
-      subtotal: session.subtotal,
-      discountAmount: session.discountAmount,
-      shippingAmount: session.shippingAmount,
-      total: session.total,
-      items: session.items,
-      status: 'confirmed',
-    });
-  } catch (createErr) {
-    await rollbackStockDeductions(Product, appliedDeductions);
-    if (createErr?.code === 11000) {
-      const duplicateOrder = await Order.findOne({ razorpayOrderId });
-      if (duplicateOrder) {
-        await PaymentSession.updateOne(
-          { _id: session._id },
-          { $set: { status: 'paid', orderId: duplicateOrder._id } }
-        );
-        return { order: duplicateOrder, alreadyFinalized: true };
-      }
-    }
-    await PaymentSession.updateOne({ _id: session._id }, { $set: { status: 'failed' } });
-    throw createErr;
-  }
-
-  await PaymentSession.updateOne(
-    { _id: session._id },
-    { $set: { status: 'paid', razorpayPaymentId, orderId: order._id } }
-  );
-
-  if (appliedDeductions.length > 0) {
-    invalidateCachePrefix('products:');
-  }
-
-  sendOrderConfirmationEmail(order).catch((mailErr) => {
-    console.warn('Order confirmation email skipped:', mailErr.message);
-  });
-
-  notifyAdminOfNewOrder(order).catch((waErr) => {
-    console.warn('WhatsApp order notification skipped:', waErr.message);
-  });
-
-  return { order, alreadyFinalized: false };
+  return null;
 }
 
-router.get('/payment-config', (_req, res) => {
-  const { enabled, keyId } = getRazorpayConfig();
-  return res.json({
-    razorpayEnabled: enabled,
-    keyId: enabled ? keyId : '',
-    currency: 'INR',
+function maybePaymentScreenshotUpload(req, res, next) {
+  const contentType = req.headers['content-type'] || '';
+  if (!contentType.includes('multipart/form-data')) return next();
+  return paymentScreenshotUpload.single('paymentScreenshot')(req, res, (err) => {
+    if (err) return res.status(400).json({ error: err.message || 'Invalid payment screenshot upload.' });
+    return next();
   });
-});
+}
 
-router.post('/razorpay/create', orderRateLimit, optionalCustomer, async (req, res) => {
+router.post('/', orderRateLimit, optionalCustomer, maybePaymentScreenshotUpload, async (req, res) => {
+  let uploadedScreenshotPublicId = '';
   try {
-    const { keyId, enabled } = getRazorpayConfig();
-    if (!enabled) {
-      return res.status(503).json({
-        error:
-          'Razorpay is not configured yet. Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET to server/.env or choose Cash on Delivery.',
-      });
-    }
-
-    const { customerName, email, phone, address, city, promoCode, items } = req.body || {};
-    validateDeliveryDetails(req.body);
-
-    const summary = await prepareOrderSummary(Product, items, promoCode);
-    const amountPaise = Math.round(summary.total * 100);
-    const orderNumber = generateOrderNumber();
-
-    const rzpOrder = await createRazorpayOrder({
-      amountPaise,
-      currency: 'INR',
-      receipt: orderNumber,
-      notes: {
-        orderNumber,
-        email: email.trim().toLowerCase(),
-      },
-    });
-
-    await PaymentSession.create({
-      orderNumber,
-      razorpayOrderId: rzpOrder.id,
-      customerId: req.customer?.sub || null,
-      customerName: customerName.trim(),
-      email: email.trim().toLowerCase(),
-      phone: phone.trim(),
-      address: address.trim(),
-      city: city.trim(),
-      promoCode: summary.cleanCode,
-      subtotal: summary.subtotal,
-      discountAmount: summary.discountAmount,
-      shippingAmount: summary.shippingAmount,
-      total: summary.total,
-      amountPaise,
-      currency: rzpOrder.currency || 'INR',
-      items: summary.normalizedItems,
-    });
-
-    return res.status(201).json({
-      keyId,
-      razorpayOrderId: rzpOrder.id,
-      amount: rzpOrder.amount,
-      currency: rzpOrder.currency || 'INR',
-      orderNumber,
-      total: summary.total,
-      prefill: {
-        name: customerName.trim(),
-        email: email.trim().toLowerCase(),
-        contact: phone.trim(),
-      },
-    });
-  } catch (err) {
-    return res.status(err.status || 400).json({ error: err.message });
-  }
-});
-
-router.post('/razorpay/verify', orderRateLimit, optionalCustomer, async (req, res) => {
-  try {
-    const {
-      razorpay_order_id: razorpayOrderId,
-      razorpay_payment_id: razorpayPaymentId,
-      razorpay_signature: razorpaySignature,
-    } = req.body || {};
-
-    if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
-      return res.status(400).json({ error: 'Missing Razorpay payment verification details.' });
-    }
-
-    const { enabled, keySecret } = getRazorpayConfig();
-    if (!enabled) {
-      return res.status(503).json({ error: 'Razorpay is not configured on the server.' });
-    }
-
-    const isValid = verifyRazorpaySignature({
-      razorpayOrderId,
-      razorpayPaymentId,
-      razorpaySignature,
-      keySecret,
-    });
-
-    if (!isValid) {
-      return res.status(400).json({ error: 'Payment signature verification failed.' });
-    }
-
-    const { order, alreadyFinalized } = await finalizeRazorpayOrder({
-      razorpayOrderId,
-      razorpayPaymentId,
-      razorpaySignature,
-    });
-
-    return res.status(alreadyFinalized ? 200 : 201).json(sanitizeOrderForCustomer(order));
-  } catch (err) {
-    return res.status(err.status || 400).json({ error: err.message });
-  }
-});
-
-router.post('/razorpay/webhook', async (req, res) => {
-  try {
-    const { webhookSecret } = getRazorpayConfig();
-    if (!webhookSecret) {
-      return res.status(503).json({ error: 'Razorpay webhook secret is not configured.' });
-    }
-
-    const signature = req.get('x-razorpay-signature');
-    if (!verifyRazorpayWebhookSignature({ rawBody: req.rawBody, signature, webhookSecret })) {
-      return res.status(400).json({ error: 'Invalid Razorpay webhook signature.' });
-    }
-
-    const event = req.body?.event;
-    const paymentEntity = req.body?.payload?.payment?.entity;
-    const orderEntity = req.body?.payload?.order?.entity;
-    const razorpayOrderId = paymentEntity?.order_id || orderEntity?.id;
-    const razorpayPaymentId = paymentEntity?.id || '';
-
-    if ((event === 'payment.captured' || event === 'order.paid') && razorpayOrderId && razorpayPaymentId) {
-      const hasSession = await PaymentSession.exists({ razorpayOrderId });
-      if (hasSession) {
-        await finalizeRazorpayOrder({ razorpayOrderId, razorpayPaymentId });
-      }
-    } else if (event === 'payment.failed' && razorpayOrderId) {
-      await PaymentSession.updateOne(
-        { razorpayOrderId, status: 'created' },
-        { $set: { status: 'failed', razorpayPaymentId } }
-      );
-    }
-
-    return res.json({ ok: true });
-  } catch (err) {
-    console.error('Razorpay webhook error:', err.message);
-    return res.status(err.status || 500).json({ error: err.message });
-  }
-});
-
-router.post('/', orderRateLimit, optionalCustomer, async (req, res) => {
-  try {
+    const body = req.body || {};
+    const items = parseItemsPayload(body.items);
+    const payload = { ...body, items };
     const {
       customerName,
       email,
@@ -292,16 +80,43 @@ router.post('/', orderRateLimit, optionalCustomer, async (req, res) => {
       city,
       paymentMethod,
       promoCode,
-      items,
-    } = req.body || {};
+    } = payload;
 
-    if (paymentMethod === 'Razorpay') {
-      return res.status(400).json({
-        error: 'Online Razorpay orders must be completed through Razorpay verification.',
-      });
+    if (paymentMethod && paymentMethod !== 'UPI' && paymentMethod !== 'COD') {
+      return res.status(400).json({ error: 'Unsupported payment method.' });
     }
 
-    validateDeliveryDetails(req.body);
+    const method = paymentMethod === 'UPI' ? 'UPI' : 'COD';
+
+    validateDeliveryDetails(payload);
+
+    let normalizedTxnId = '';
+    let screenshot = { url: '', publicId: '' };
+    if (method === 'UPI') {
+      normalizedTxnId = normalizeTransactionId(body.transactionId);
+      if (!normalizedTxnId) {
+        return res.status(400).json({ error: 'UPI Transaction ID / UTR is required.' });
+      }
+      if (!isValidTransactionId(normalizedTxnId)) {
+        return res.status(400).json({ error: 'Enter a valid UPI Transaction ID / UTR (8-40 letters/numbers).' });
+      }
+
+      const duplicate = await Order.findOne({
+        paymentMethod: 'UPI',
+        transactionId: normalizedTxnId,
+      }).select('_id orderNumber').lean();
+      if (duplicate) {
+        return res.status(409).json({
+          error: 'This UPI Transaction ID / UTR has already been used. Please enter the correct transaction ID or contact support.',
+        });
+      }
+
+      if (req.file?.buffer) {
+        screenshot = await uploadPaymentScreenshot(req.file.buffer, req.file.originalname || 'payment-proof');
+        uploadedScreenshotPublicId = screenshot.publicId || '';
+      }
+    }
+
     const summary = await prepareOrderSummary(Product, items, promoCode);
     const appliedDeductions = await deductStockAtomic(Product, summary.normalizedItems, summary.requestedStock);
     const orderNumber = generateOrderNumber();
@@ -316,17 +131,26 @@ router.post('/', orderRateLimit, optionalCustomer, async (req, res) => {
         phone: phone.trim(),
         address: address.trim(),
         city: city.trim(),
-        paymentMethod: paymentMethod || 'COD',
+        paymentMethod: method,
         paymentStatus: 'pending',
+        transactionId: normalizedTxnId,
+        paymentScreenshot: screenshot.url,
+        paymentScreenshotPublicId: screenshot.publicId,
         promoCode: summary.cleanCode,
         subtotal: summary.subtotal,
         discountAmount: summary.discountAmount,
         shippingAmount: summary.shippingAmount,
         total: summary.total,
         items: summary.normalizedItems,
+        status: 'pending',
       });
     } catch (createErr) {
       await rollbackStockDeductions(Product, appliedDeductions);
+      if (createErr?.code === 11000 && method === 'UPI') {
+        const err = new Error('This UPI Transaction ID / UTR has already been used.');
+        err.status = 409;
+        throw err;
+      }
       throw createErr;
     }
 
@@ -334,16 +158,21 @@ router.post('/', orderRateLimit, optionalCustomer, async (req, res) => {
       invalidateCachePrefix('products:');
     }
 
-    sendOrderConfirmationEmail(order).catch((mailErr) => {
-      console.warn('Order confirmation email skipped:', mailErr.message);
-    });
-
-    notifyAdminOfNewOrder(order).catch((waErr) => {
-      console.warn('WhatsApp order notification skipped:', waErr.message);
-    });
+    if (method === 'UPI') {
+      sendUpiOrderPendingEmail(order).catch((mailErr) => {
+        console.warn('UPI pending email skipped:', mailErr.message);
+      });
+    } else {
+      sendOrderConfirmationEmail(order).catch((mailErr) => {
+        console.warn('Order confirmation email skipped:', mailErr.message);
+      });
+    }
 
     return res.status(201).json(sanitizeOrderForCustomer(order));
   } catch (err) {
+    if (uploadedScreenshotPublicId) {
+      deleteCloudinaryAsset(uploadedScreenshotPublicId, { type: 'authenticated', resourceType: 'image' }).catch(() => {});
+    }
     return res.status(err.status || 400).json({ error: err.message });
   }
 });
@@ -354,13 +183,36 @@ router.get('/', requireAdmin, async (req, res) => {
     if (req.query.status && req.query.status !== 'all') {
       filter.status = req.query.status;
     }
+    if (req.query.paymentMethod && req.query.paymentMethod !== 'all') {
+      filter.paymentMethod = req.query.paymentMethod;
+    }
+    if (req.query.paymentStatus && req.query.paymentStatus !== 'all') {
+      filter.paymentStatus = req.query.paymentStatus;
+    }
+    const q = String(req.query.q || '').trim();
+    if (q) {
+      const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      filter.$or = [
+        { orderNumber: rx },
+        { phone: rx },
+        { customerName: rx },
+        { email: rx },
+        { transactionId: rx },
+      ];
+    }
     const limit = Math.min(500, Math.max(1, Number(req.query.limit || 200)));
     const orders = await Order.find(filter)
-      .select('-whatsappNotification.lockExpiresAt')
       .sort({ createdAt: -1 })
       .limit(limit)
       .lean();
-    return res.json(orders);
+
+    const withScreenshots = orders.map((o) => ({
+      ...o,
+      paymentScreenshotUrl: o.paymentScreenshotPublicId
+        ? getSignedPaymentScreenshotUrl(o.paymentScreenshotPublicId)
+        : o.paymentScreenshot || '',
+    }));
+    return res.json(withScreenshots);
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
@@ -375,6 +227,20 @@ router.patch('/:id', requireAdmin, async (req, res) => {
     const nextStatus = req.body.status;
     if (!nextStatus) {
       return res.status(400).json({ error: 'Order status is required.' });
+    }
+
+    if (req.body.paymentStatus !== undefined || req.body.transactionId !== undefined) {
+      return res.status(400).json({ error: 'Payment fields cannot be modified through this endpoint.' });
+    }
+
+    if (
+      existing.paymentMethod === 'UPI' &&
+      existing.paymentStatus !== 'verified' &&
+      ['confirmed', 'shipped', 'delivered'].includes(nextStatus)
+    ) {
+      return res.status(400).json({
+        error: 'UPI payment must be manually verified before confirming or processing this order.',
+      });
     }
 
     existing.status = nextStatus;
@@ -400,42 +266,90 @@ router.patch('/:id', requireAdmin, async (req, res) => {
   }
 });
 
-router.post('/:id/whatsapp-retry', requireAdmin, async (req, res) => {
+router.patch('/:id/payment/verify', requireAdmin, async (req, res) => {
   try {
-    const existing = await Order.findById(req.params.id);
-    if (!existing) {
-      return res.status(404).json({ error: 'Order not found' });
+    const order = await Order.findById(req.params.id);
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+    if (order.paymentMethod !== 'UPI') {
+      return res.status(400).json({ error: 'Only manual UPI payments can be verified here.' });
+    }
+    if (order.paymentStatus === 'verified') {
+      return res.status(409).json({ error: 'Payment is already verified.', order });
+    }
+    if (order.paymentStatus === 'rejected') {
+      return res.status(409).json({ error: 'A rejected payment cannot be verified. Ask customer to place a new order.' });
+    }
+    if (order.status === 'cancelled') {
+      return res.status(400).json({ error: 'Cancelled orders cannot be marked as paid.' });
     }
 
-    if (existing.whatsappNotification?.status === 'sent') {
-      return res.status(409).json({
-        error: 'WhatsApp notification has already been sent for this order.',
-        order: existing,
-      });
+    order.paymentStatus = 'verified';
+    order.paymentVerifiedAt = new Date();
+    order.paymentVerifiedBy = req.admin?.email || 'admin';
+    order.paymentRejectionReason = '';
+    if (order.status === 'pending') {
+      order.status = 'confirmed';
     }
-
-    const result = await notifyAdminOfNewOrder(existing, { isRetry: true });
-    if (result.skipped) {
-      return res.status(result.alreadySent ? 409 : 400).json({
-        error: result.reason,
-        order: existing,
-      });
-    }
-
-    const updatedOrder = result.order || (await Order.findById(existing._id));
-    if (!result.sent) {
-      return res.status(502).json({
-        error: result.errorMessage || 'WhatsApp notification retry failed.',
-        errorCode: result.errorCode || 'WHATSAPP_RETRY_FAILED',
-        order: updatedOrder,
-      });
-    }
-
-    return res.json({
-      ok: true,
-      messageId: result.messageId,
-      order: updatedOrder,
+    order.paymentVerificationHistory.push({
+      action: 'verified',
+      byEmail: req.admin?.email || '',
+      at: new Date(),
     });
+    await order.save();
+
+    sendPaymentVerifiedEmail(order).catch((mailErr) => {
+      console.warn('Payment verified email skipped:', mailErr.message);
+    });
+
+    return res.json(order);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+router.patch('/:id/payment/reject', requireAdmin, async (req, res) => {
+  try {
+    const reason = String(req.body?.reason || '').trim();
+    if (reason.length < 5) {
+      return res.status(400).json({ error: 'A rejection reason (min 5 characters) is required.' });
+    }
+
+    const order = await Order.findById(req.params.id);
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+    if (order.paymentMethod !== 'UPI') {
+      return res.status(400).json({ error: 'Only manual UPI payments can be rejected here.' });
+    }
+    if (order.paymentStatus === 'verified') {
+      return res.status(409).json({ error: 'A verified payment cannot be rejected.' });
+    }
+    if (order.paymentStatus === 'rejected') {
+      return res.status(409).json({ error: 'Payment is already rejected.', order });
+    }
+
+    const wasCancelled = order.status === 'cancelled';
+    order.paymentStatus = 'rejected';
+    order.paymentVerifiedAt = null;
+    order.paymentVerifiedBy = req.admin?.email || 'admin';
+    order.paymentRejectionReason = reason;
+    order.status = 'cancelled'; // do not process; release reserved stock
+    order.paymentVerificationHistory.push({
+      action: 'rejected',
+      byEmail: req.admin?.email || '',
+      reason,
+      at: new Date(),
+    });
+    await order.save();
+
+    if (!wasCancelled) {
+      await restoreOrderStock(Product, order.items);
+      invalidateCachePrefix('products:');
+    }
+
+    sendPaymentRejectedEmail(order).catch((mailErr) => {
+      console.warn('Payment rejected email skipped:', mailErr.message);
+    });
+
+    return res.json(order);
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }

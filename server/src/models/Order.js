@@ -12,20 +12,13 @@ const orderItemSchema = new mongoose.Schema(
   { _id: false }
 );
 
-const whatsappNotificationSchema = new mongoose.Schema(
+const paymentVerificationAuditSchema = new mongoose.Schema(
   {
-    status: {
-      type: String,
-      enum: ['pending', 'sent', 'failed'],
-      default: 'pending',
-    },
-    messageId: { type: String, default: '' },
-    attempts: { type: Number, default: 0 },
-    lastAttemptAt: { type: Date, default: null },
-    sentAt: { type: Date, default: null },
-    errorCode: { type: String, default: '' },
-    errorMessage: { type: String, default: '' },
-    lockExpiresAt: { type: Date, default: null },
+    action: { type: String, enum: ['verified', 'rejected'], required: true },
+    byEmail: { type: String, default: '' },
+    byId: { type: mongoose.Schema.Types.ObjectId, ref: 'AdminSecurity', default: null },
+    reason: { type: String, default: '' },
+    at: { type: Date, default: Date.now },
   },
   { _id: false }
 );
@@ -41,17 +34,24 @@ const orderSchema = new mongoose.Schema(
     city: { type: String, required: true, trim: true },
     paymentMethod: {
       type: String,
-      enum: ['Razorpay', 'UPI', 'Card', 'COD'],
-      default: 'Razorpay',
+      enum: ['UPI', 'COD'],
+      default: 'UPI',
     },
     paymentStatus: {
       type: String,
-      enum: ['pending', 'paid', 'failed', 'refunded'],
+      enum: ['pending', 'paid', 'failed', 'refunded', 'verified', 'rejected'],
       default: 'pending',
     },
-    razorpayOrderId: { type: String, default: '' },
-    razorpayPaymentId: { type: String, default: '' },
-    razorpaySignature: { type: String, default: '' },
+    transactionId: { type: String, default: '', trim: true },
+    paymentScreenshot: { type: String, default: '' },
+    paymentScreenshotPublicId: { type: String, default: '' },
+    paymentVerifiedAt: { type: Date, default: null },
+    paymentVerifiedBy: { type: String, default: '' },
+    paymentRejectionReason: { type: String, default: '', trim: true },
+    paymentVerificationHistory: {
+      type: [paymentVerificationAuditSchema],
+      default: [],
+    },
     paidAt: { type: Date, default: null },
     promoCode: { type: String, trim: true, uppercase: true, default: '' },
     subtotal: { type: Number, required: true },
@@ -64,10 +64,6 @@ const orderSchema = new mongoose.Schema(
       enum: ['pending', 'confirmed', 'shipped', 'delivered', 'cancelled'],
       default: 'pending',
     },
-    whatsappNotification: {
-      type: whatsappNotificationSchema,
-      default: () => ({}),
-    },
   },
   { timestamps: true }
 );
@@ -75,20 +71,26 @@ const orderSchema = new mongoose.Schema(
 orderSchema.index({ customerId: 1, createdAt: -1 });
 orderSchema.index({ email: 1, createdAt: -1 });
 orderSchema.index({ status: 1, createdAt: -1 });
-orderSchema.index({ 'whatsappNotification.status': 1, createdAt: -1 });
+orderSchema.index({ paymentMethod: 1, paymentStatus: 1, createdAt: -1 });
 orderSchema.index({ createdAt: -1 });
 orderSchema.index(
-  { razorpayOrderId: 1 },
-  { unique: true, partialFilterExpression: { razorpayOrderId: { $type: 'string', $gt: '' } } }
+  { transactionId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { paymentMethod: 'UPI', transactionId: { $type: 'string', $gt: '' } },
+  }
 );
 
 /**
- * Strips internal notification metadata before returning an order to customer endpoints.
+ * Strips internal/admin-only metadata before returning an order to customer endpoints.
  */
 export function sanitizeOrderForCustomer(order) {
   if (!order) return order;
   const plain = typeof order.toObject === 'function' ? order.toObject() : { ...order };
-  delete plain.whatsappNotification;
+  delete plain.paymentScreenshot;
+  delete plain.paymentScreenshotPublicId;
+  delete plain.paymentVerificationHistory;
+  delete plain.paymentVerifiedBy;
   return plain;
 }
 

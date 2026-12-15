@@ -623,7 +623,6 @@ router.get('/orders', requireCustomer, async (req, res) => {
     const orders = await Order.find({
       $or: [{ customerId: req.customer.sub }, { email: req.customer.email.toLowerCase() }],
     })
-      .select('-whatsappNotification')
       .sort({ createdAt: -1 })
       .limit(100)
       .lean();
