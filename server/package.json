@@ -1,0 +1,26 @@
+{
+  "name": "vani-garments-server",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "dev": "node --watch src/index.js",
+    "start": "NODE_ENV=production node src/cluster.js",
+    "start:single": "NODE_ENV=production node src/index.js",
+    "seed": "node src/seed/runSeed.js"
+  },
+  "dependencies": {
+    "axios": "^1.22.0",
+    "cloudinary": "^2.11.0",
+    "compression": "^1.8.2",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "google-auth-library": "^11.3.4",
+    "helmet": "^8.3.0",
+    "jsonwebtoken": "^9.0.2",
+    "mongoose": "^8.10.1",
+    "multer": "^2.5.0",
+    "nodemailer": "^10.6.3"
+  }
+}
