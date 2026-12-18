@@ -129,3 +129,10 @@ export const orderRateLimit = createSharedRateLimiter({
   max: Number(process.env.ORDER_RATE_LIMIT || 25),
   message: 'Too many order requests from this IP. Please wait a moment.',
 });
+
+export const newsletterRateLimit = createSharedRateLimiter({
+  prefix: 'newsletter',
+  windowMs: 15 * 60_000,
+  max: Number(process.env.NEWSLETTER_RATE_LIMIT || 10),
+  message: 'Too many newsletter requests from this IP. Please try again later.',
+});

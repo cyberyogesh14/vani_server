@@ -66,8 +66,9 @@ router.post('/login', async (req, res) => {
       return res.status(503).json({ error: 'Admin authentication is not configured.' });
     }
 
-    const { email, password } = req.body || {};
-    if (!email || !password) {
+    const rawEmail = req.body?.email;
+    const rawPassword = req.body?.password;
+    if (typeof rawEmail !== 'string' || typeof rawPassword !== 'string' || !rawEmail.trim() || !rawPassword) {
       return res.status(400).json({ error: 'Email and password are required' });
     }
 
@@ -88,8 +89,8 @@ router.post('/login', async (req, res) => {
       });
     }
 
-    const emailMatches = safeCompare(email.trim().toLowerCase(), cfg.adminEmail.toLowerCase());
-    const passwordMatches = safeCompare(password, cfg.adminPassword);
+    const emailMatches = safeCompare(rawEmail.trim().toLowerCase(), cfg.adminEmail.toLowerCase());
+    const passwordMatches = safeCompare(rawPassword, cfg.adminPassword);
 
     if (!emailMatches || !passwordMatches) {
       const nextAttempts = (sec.failedAttempts || 0) + 1;

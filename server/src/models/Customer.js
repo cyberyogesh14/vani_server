@@ -5,6 +5,7 @@ const addressSchema = new mongoose.Schema(
     label: { type: String, trim: true, default: 'Home' },
     line1: { type: String, required: true, trim: true },
     city: { type: String, required: true, trim: true },
+    pinCode: { type: String, trim: true, default: '' },
     phone: { type: String, trim: true, default: '' },
     isDefault: { type: Boolean, default: false },
   },

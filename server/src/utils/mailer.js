@@ -1,4 +1,8 @@
 import nodemailer from 'nodemailer';
+import {
+  FULFILMENT_METHODS,
+  PICKUP_NOTIFICATION_MESSAGE,
+} from '../config/fulfilment.js';
 
 function escapeHtml(value = '') {
   return String(value)
@@ -189,8 +193,10 @@ export async function sendOtpEmail({ to, name, otp, purpose, expiryMinutes = 10 
     previewLog: `[OTP DEV PREVIEW] To: ${to} | Purpose: ${purpose} | Code: ${otp}`,
   });
 
-  if (mode !== 'dev-console') {
+  if (mode !== 'dev-console' && process.env.NODE_ENV !== 'production') {
     console.log(`[OTP MAIL SENT] To: ${to} | Purpose: ${purpose}`);
+  } else if (mode !== 'dev-console') {
+    console.log(`[OTP MAIL SENT] Purpose: ${purpose}`);
   }
 
   return {
@@ -223,6 +229,51 @@ function renderOrderItemsText(order) {
     .join('\n');
 }
 
+function isSelfPickupOrder(order) {
+  return order?.fulfilmentMethod === FULFILMENT_METHODS.SELF_PICKUP;
+}
+
+function renderFulfilmentSummaryText(order) {
+  if (isSelfPickupOrder(order)) {
+    const lines = [
+      'Fulfilment method: SELF PICKUP',
+      `PIN Code: ${order.pinCode || '136027'}`,
+      `Pickup location: ${order.pickupLocation || 'Kaithal, Haryana – 136027'}`,
+    ];
+    if (order.pickupAddress) lines.push(`Store address: ${order.pickupAddress}`);
+    if (order.pickupInstructions) lines.push(`Pickup instructions: ${order.pickupInstructions}`);
+    if (order.pickupStatus) lines.push(`Pickup status: ${order.pickupStatus}`);
+    lines.push(PICKUP_NOTIFICATION_MESSAGE);
+    return lines;
+  }
+
+  return [
+    'Fulfilment method: HOME DELIVERY',
+    `Delivery address: ${order.address}, ${order.city}${order.pinCode ? ` - ${order.pinCode}` : ''}`,
+    `Shipping: ${order.shippingAmount === 0 ? 'Complimentary' : formatInr(order.shippingAmount)}`,
+  ];
+}
+
+function renderFulfilmentSummaryHtml(order) {
+  if (isSelfPickupOrder(order)) {
+    return `
+      <div><strong>Fulfilment:</strong> SELF PICKUP</div>
+      <div><strong>Location:</strong> ${escapeHtml(order.pickupLocation || 'Kaithal, Haryana – 136027')}</div>
+      ${order.pickupAddress ? `<div><strong>Store address:</strong> ${escapeHtml(order.pickupAddress)}</div>` : ''}
+      ${order.pickupInstructions ? `<div><strong>Pickup instructions:</strong> ${escapeHtml(order.pickupInstructions)}</div>` : ''}
+      ${order.pickupStatus ? `<div><strong>Pickup status:</strong> ${escapeHtml(order.pickupStatus)}</div>` : ''}
+      <div><strong>Shipping:</strong> Free (Self Pickup)</div>
+      <div style="margin-top:6px;color:#6b5a60;">${escapeHtml(PICKUP_NOTIFICATION_MESSAGE)}</div>
+    `;
+  }
+
+  return `
+    <div><strong>Fulfilment:</strong> Home Delivery</div>
+    <div><strong>Shipping:</strong> ${order.shippingAmount === 0 ? 'Complimentary' : escapeHtml(formatInr(order.shippingAmount))}</div>
+    <div><strong>Deliver to:</strong> ${escapeHtml(order.address)}, ${escapeHtml(order.city)}${order.pinCode ? ` — ${escapeHtml(order.pinCode)}` : ''}</div>
+  `;
+}
+
 export async function sendOrderConfirmationEmail(order) {
   if (!order?.email) return null;
   const itemsText = renderOrderItemsText(order);
@@ -240,7 +291,7 @@ export async function sendOrderConfirmationEmail(order) {
     itemsText,
     '',
     `Total: ${formatInr(order.total)} (${paymentLabel})`,
-    `Delivery address: ${order.address}, ${order.city}`,
+    ...renderFulfilmentSummaryText(order),
   ].join('\n');
 
   const html = wrapEmailLayout({
@@ -255,8 +306,7 @@ export async function sendOrderConfirmationEmail(order) {
       </table>
       <div style="background:#f6efec;border:1px solid #e9dfdf;border-radius:4px;padding:14px 16px;font-size:13px;line-height:1.7;">
         <div><strong>Total:</strong> ${escapeHtml(formatInr(order.total))} (${escapeHtml(paymentLabel)})</div>
-        <div><strong>Shipping:</strong> ${order.shippingAmount === 0 ? 'Complimentary' : escapeHtml(formatInr(order.shippingAmount))}</div>
-        <div><strong>Deliver to:</strong> ${escapeHtml(order.address)}, ${escapeHtml(order.city)}</div>
+        ${renderFulfilmentSummaryHtml(order)}
       </div>
     `,
   });
@@ -279,6 +329,7 @@ export async function sendUpiOrderPendingEmail(order) {
     `We received your order ${order.orderNumber} with UPI payment details.`,
     `UPI Transaction ID / UTR: ${order.transactionId || 'N/A'}`,
     `Amount: ${formatInr(order.total)}`,
+    ...renderFulfilmentSummaryText(order),
     '',
     'Your payment will be manually verified by our team after checking the actual UPI transaction.',
     'You will receive another email once payment is verified or if we need action from you.',
@@ -295,6 +346,7 @@ export async function sendUpiOrderPendingEmail(order) {
         <div><strong>Amount:</strong> ${escapeHtml(formatInr(order.total))}</div>
         <div><strong>UPI Transaction ID / UTR:</strong> ${escapeHtml(order.transactionId || 'N/A')}</div>
         <div><strong>Status:</strong> Pending manual verification</div>
+        ${renderFulfilmentSummaryHtml(order)}
       </div>
       <p style="margin:16px 0 0;font-size:13px;line-height:1.7;color:#6b5a60;">
         Our team will verify the payment in our UPI account before confirming the order. A submitted UTR or screenshot is not treated as automatic proof of payment.
@@ -320,6 +372,7 @@ export async function sendPaymentVerifiedEmail(order) {
     `Your UPI payment for order ${order.orderNumber} has been verified.`,
     `Amount: ${formatInr(order.total)}`,
     `Transaction ID / UTR: ${order.transactionId || 'N/A'}`,
+    ...renderFulfilmentSummaryText(order),
     '',
     'Your order is now confirmed and will be processed by our team.',
   ].join('\n');
@@ -335,6 +388,7 @@ export async function sendPaymentVerifiedEmail(order) {
         <div><strong>Amount:</strong> ${escapeHtml(formatInr(order.total))}</div>
         <div><strong>Transaction ID / UTR:</strong> ${escapeHtml(order.transactionId || 'N/A')}</div>
         <div><strong>Order status:</strong> Confirmed</div>
+        ${renderFulfilmentSummaryHtml(order)}
       </div>
       <p style="margin:16px 0 0;font-size:13px;line-height:1.7;">Your order is now confirmed and will be processed.</p>
     `,
@@ -406,17 +460,47 @@ const STATUS_COPY = {
   },
 };
 
+const PICKUP_STATUS_COPY = {
+  'Order Confirmed': {
+    heading: 'Your self-pickup order is confirmed',
+    message: `Your order has been confirmed for self-pickup at our Kaithal store. ${PICKUP_NOTIFICATION_MESSAGE}`,
+  },
+  Preparing: {
+    heading: 'Your self-pickup order is being prepared',
+    message: `Our team is preparing your pieces for pickup. ${PICKUP_NOTIFICATION_MESSAGE}`,
+  },
+  'Ready for Pickup': {
+    heading: 'Your order is ready for pickup!',
+    message: 'Your Vani Garments order is ready for collection at our Kaithal store.',
+  },
+  'Picked Up': {
+    heading: 'Your order has been picked up',
+    message: 'Thank you for collecting your order from Vani Garments. We hope you love your pieces.',
+  },
+};
+
 /**
- * Sends a status update email when an order transitions to confirmed/shipped/delivered/cancelled.
+ * Sends a status update email when an order transitions to confirmed/shipped/delivered/cancelled or a pickup status changes.
  */
 export async function sendOrderStatusEmail(order) {
   if (!order?.email) return null;
-  const copy = STATUS_COPY[order.status] || {
-    heading: `Order status: ${order.status}`,
-    message: `Your order ${order.orderNumber} status has been updated to ${order.status}.`,
-  };
+  const selfPickup = isSelfPickupOrder(order);
+  const copy =
+    order.status === 'cancelled'
+      ? STATUS_COPY.cancelled
+      : selfPickup && order.pickupStatus && PICKUP_STATUS_COPY[order.pickupStatus]
+        ? PICKUP_STATUS_COPY[order.pickupStatus]
+        : STATUS_COPY[order.status] || {
+            heading: `Order status: ${order.status}`,
+            message: `Your order ${order.orderNumber} status has been updated to ${order.status}.`,
+          };
 
-  const subject = `Order ${order.orderNumber} is ${order.status} — Vani Garments`;
+  const displayStatus =
+    selfPickup && order.status !== 'cancelled' && order.pickupStatus
+      ? order.pickupStatus
+      : String(order.status).toUpperCase();
+
+  const subject = `Order ${order.orderNumber} — ${displayStatus} — Vani Garments`;
   const text = [
     `Hello ${order.customerName},`,
     '',
@@ -424,7 +508,7 @@ export async function sendOrderStatusEmail(order) {
     copy.message,
     '',
     `Order total: ${formatInr(order.total)}`,
-    `Delivery city: ${order.city}`,
+    ...renderFulfilmentSummaryText(order),
   ].join('\n');
 
   const html = wrapEmailLayout({
@@ -437,10 +521,11 @@ export async function sendOrderStatusEmail(order) {
       <p style="margin:0 0 18px;font-size:14px;line-height:1.7;">
         ${escapeHtml(copy.message)}
       </p>
-      <div style="background:#f6efec;border:1px solid #e9dfdf;border-radius:4px;padding:14px 16px;font-size:13px;">
+      <div style="background:#f6efec;border:1px solid #e9dfdf;border-radius:4px;padding:14px 16px;font-size:13px;line-height:1.7;">
         <div><strong>Order:</strong> ${escapeHtml(order.orderNumber)}</div>
-        <div><strong>Status:</strong> ${escapeHtml(String(order.status).toUpperCase())}</div>
+        <div><strong>Status:</strong> ${escapeHtml(displayStatus)}</div>
         <div><strong>Total:</strong> ${escapeHtml(formatInr(order.total))}</div>
+        ${renderFulfilmentSummaryHtml(order)}
       </div>
     `,
   });
@@ -450,6 +535,6 @@ export async function sendOrderStatusEmail(order) {
     subject,
     text,
     html,
-    previewLog: `[ORDER STATUS DEV PREVIEW] To: ${order.email} | Order: ${order.orderNumber} | Status: ${order.status}`,
+    previewLog: `[ORDER STATUS DEV PREVIEW] To: ${order.email} | Order: ${order.orderNumber} | Status: ${displayStatus}`,
   });
 }

@@ -1,4 +1,9 @@
 import mongoose from 'mongoose';
+import {
+  DELIVERY_ORDER_STATUSES,
+  FULFILMENT_METHODS,
+  PICKUP_STATUSES,
+} from '../config/fulfilment.js';
 
 const orderItemSchema = new mongoose.Schema(
   {
@@ -8,6 +13,7 @@ const orderItemSchema = new mongoose.Schema(
     size: { type: String, required: true },
     price: { type: Number, required: true },
     qty: { type: Number, required: true, min: 1 },
+    weightGrams: { type: Number, default: 500, min: 1 },
   },
   { _id: false }
 );
@@ -30,8 +36,31 @@ const orderSchema = new mongoose.Schema(
     customerName: { type: String, required: true, trim: true },
     email: { type: String, required: true, trim: true, lowercase: true },
     phone: { type: String, required: true, trim: true },
-    address: { type: String, required: true, trim: true },
-    city: { type: String, required: true, trim: true },
+    pinCode: { type: String, trim: true, default: '' },
+    fulfilmentMethod: {
+      type: String,
+      enum: Object.values(FULFILMENT_METHODS),
+      default: FULFILMENT_METHODS.HOME_DELIVERY,
+    },
+    address: { type: String, trim: true, default: '' },
+    city: { type: String, trim: true, default: '' },
+    pickupLocation: { type: String, trim: true, default: '' },
+    pickupAddress: { type: String, trim: true, default: '' },
+    pickupInstructions: { type: String, trim: true, default: '' },
+    pickupStatus: {
+      type: String,
+      enum: ['', ...PICKUP_STATUSES],
+      default: '',
+    },
+    clientRequestId: { type: String, trim: true, default: '' },
+    awbNumber: { type: String, trim: true, default: '' },
+    courierName: { type: String, trim: true, default: '' },
+    labelUrl: { type: String, trim: true, default: '' },
+    trackingUrl: { type: String, trim: true, default: '' },
+    bmdRequestId: { type: String, trim: true, default: '' },
+    bmdShipmentId: { type: String, trim: true, default: '' },
+    trackingStatus: { type: String, trim: true, default: '' },
+    trackingUpdatedAt: { type: Date, default: null },
     paymentMethod: {
       type: String,
       enum: ['UPI', 'COD'],
@@ -61,7 +90,7 @@ const orderSchema = new mongoose.Schema(
     items: [orderItemSchema],
     status: {
       type: String,
-      enum: ['pending', 'confirmed', 'shipped', 'delivered', 'cancelled'],
+      enum: DELIVERY_ORDER_STATUSES,
       default: 'pending',
     },
   },
@@ -71,6 +100,9 @@ const orderSchema = new mongoose.Schema(
 orderSchema.index({ customerId: 1, createdAt: -1 });
 orderSchema.index({ email: 1, createdAt: -1 });
 orderSchema.index({ status: 1, createdAt: -1 });
+orderSchema.index({ fulfilmentMethod: 1, createdAt: -1 });
+orderSchema.index({ pinCode: 1, createdAt: -1 });
+orderSchema.index({ awbNumber: 1 }, { sparse: true });
 orderSchema.index({ paymentMethod: 1, paymentStatus: 1, createdAt: -1 });
 orderSchema.index({ createdAt: -1 });
 orderSchema.index(
@@ -78,6 +110,13 @@ orderSchema.index(
   {
     unique: true,
     partialFilterExpression: { paymentMethod: 'UPI', transactionId: { $type: 'string', $gt: '' } },
+  }
+);
+orderSchema.index(
+  { clientRequestId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { clientRequestId: { $type: 'string', $gt: '' } },
   }
 );
 

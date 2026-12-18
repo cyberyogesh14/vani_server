@@ -27,6 +27,24 @@ function buildProductWriteFields(body) {
     ...(body.active !== undefined ? { active: Boolean(body.active) } : {}),
   };
 
+  if (body.weightGrams !== undefined) {
+    const parsedWeight = Number(body.weightGrams);
+    if (Number.isFinite(parsedWeight) && parsedWeight >= 1) {
+      fields.weightGrams = Math.round(parsedWeight);
+    }
+  }
+
+  if (body.dimensionsCm && typeof body.dimensionsCm === 'object') {
+    const l = Number(body.dimensionsCm.length);
+    const w = Number(body.dimensionsCm.width);
+    const h = Number(body.dimensionsCm.height);
+    fields.dimensionsCm = {
+      length: Number.isFinite(l) && l >= 1 ? Math.round(l) : 30,
+      width: Number.isFinite(w) && w >= 1 ? Math.round(w) : 25,
+      height: Number.isFinite(h) && h >= 1 ? Math.round(h) : 5,
+    };
+  }
+
   if (body.sizeStock && typeof body.sizeStock === 'object') {
     const normalized = normalizeSizeStock(body.sizeStock);
     fields.sizeStock = normalized;
@@ -42,24 +60,51 @@ function buildProductWriteFields(body) {
 router.get('/', async (req, res) => {
   try {
     const showAll = req.query.all === 'true';
-    const cacheKey = showAll ? 'products:all' : 'products:active';
-    const cached = getCached(cacheKey);
-    if (cached) {
+    const hasPage = req.query.page !== undefined || req.query.limit !== undefined;
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 100));
+    const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
+
+    if (!hasPage) {
+      const cacheKey = showAll ? 'products:all' : 'products:active';
+      const cached = getCached(cacheKey);
+      if (cached) {
+        if (!showAll) {
+          res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=30');
+        }
+        res.setHeader('X-Total-Count', String(cached.length));
+        return res.json(cached);
+      }
+
+      const filter = showAll ? {} : { active: true };
+      const products = await Product.find(filter).sort({ id: 1 }).lean();
+      setCached(cacheKey, products, 30000);
       if (!showAll) {
         res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=30');
       }
-      return res.json(cached);
+      res.setHeader('X-Total-Count', String(products.length));
+      return res.json(products);
     }
 
     const filter = showAll ? {} : { active: true };
-    const products = await Product.find(filter).sort({ id: 1 }).lean();
-    setCached(cacheKey, products, 30000);
-    if (!showAll) {
-      res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=30');
+    const skip = (page - 1) * limit;
+    const [products, total] = await Promise.all([
+      Product.find(filter).sort({ id: 1 }).skip(skip).limit(limit).lean(),
+      Product.countDocuments(filter),
+    ]);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    res.setHeader('X-Total-Count', String(total));
+    res.setHeader('X-Page', String(page));
+    res.setHeader('X-Limit', String(limit));
+    res.setHeader('X-Total-Pages', String(totalPages));
+
+    if (req.query.page !== undefined) {
+      return res.json({ items: products, page, limit, total, totalPages });
     }
     return res.json(products);
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({
+      error: process.env.NODE_ENV === 'production' ? 'Internal server error' : err.message,
+    });
   }
 });
 

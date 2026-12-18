@@ -18,6 +18,7 @@ import {
 import { sendOrderStatusEmail, sendOtpEmail } from '../utils/mailer.js';
 import { restoreOrderStock } from '../utils/productStock.js';
 import { invalidateCachePrefix } from '../utils/cache.js';
+import { isValidPinCode, normalizePinCode } from '../config/fulfilment.js';
 import {
   canonicalizeOtpEmail,
   evaluateOtpSend,
@@ -213,10 +214,10 @@ async function issueOtpChallenge({
 router.post('/send-otp', async (req, res) => {
   try {
     const mode = req.body?.mode === 'signup' ? 'signup' : 'login';
-    const email = req.body?.email?.trim()?.toLowerCase();
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const canonicalEmail = canonicalizeOtpEmail(email);
-    const name = req.body?.name?.trim() || '';
-    const phone = req.body?.phone?.trim() || '';
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
 
     if (!email || !EMAIL_RE.test(email)) {
       return res.status(400).json({ error: 'Please enter a valid email address.' });
@@ -249,7 +250,7 @@ router.post('/send-otp', async (req, res) => {
 
 router.post('/resend-otp', async (req, res) => {
   try {
-    const email = req.body?.email?.trim()?.toLowerCase();
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const canonicalEmail = canonicalizeOtpEmail(email);
     if (!email || !EMAIL_RE.test(email)) {
       return res.status(400).json({ error: 'Please enter a valid email address.' });
@@ -289,9 +290,11 @@ router.post('/resend-otp', async (req, res) => {
 
 router.post('/verify-otp', async (req, res) => {
   try {
-    const email = req.body?.email?.trim()?.toLowerCase();
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const canonicalEmail = canonicalizeOtpEmail(email);
-    const otp = String(req.body?.otp || '').trim();
+    const otp = typeof req.body?.otp === 'string' || typeof req.body?.otp === 'number'
+      ? String(req.body.otp).trim()
+      : '';
 
     if (!email || !EMAIL_RE.test(email)) {
       return res.status(400).json({ error: 'Please enter a valid email address.' });
@@ -477,7 +480,9 @@ router.get('/me', optionalCustomer, async (req, res) => {
     }
     return res.json({ customer: sanitizeCustomer(customer) });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({
+      error: process.env.NODE_ENV === 'production' ? 'Internal server error' : err.message,
+    });
   }
 });
 
@@ -509,14 +514,18 @@ router.patch('/profile', requireCustomer, async (req, res) => {
 
 router.post('/addresses', requireCustomer, async (req, res) => {
   try {
-    const line1 = req.body?.line1?.trim();
-    const city = req.body?.city?.trim();
-    const label = req.body?.label?.trim() || 'Home';
-    const phone = req.body?.phone?.trim() || '';
+    const line1 = typeof req.body?.line1 === 'string' ? req.body.line1.trim() : '';
+    const city = typeof req.body?.city === 'string' ? req.body.city.trim() : '';
+    const pinCode = normalizePinCode(typeof req.body?.pinCode === 'string' ? req.body.pinCode : '');
+    const label = typeof req.body?.label === 'string' && req.body.label.trim() ? req.body.label.trim() : 'Home';
+    const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
     const isDefault = Boolean(req.body?.isDefault);
 
     if (!line1 || !city) {
       return res.status(400).json({ error: 'Delivery address and city are required.' });
+    }
+    if (pinCode && !isValidPinCode(pinCode)) {
+      return res.status(400).json({ error: 'PIN code must be exactly 6 digits.' });
     }
 
     const customer = await Customer.findById(req.customer.sub);
@@ -535,7 +544,7 @@ router.post('/addresses', requireCustomer, async (req, res) => {
       });
     }
 
-    customer.addresses.push({ label, line1, city, phone, isDefault: makeDefault });
+    customer.addresses.push({ label, line1, city, pinCode, phone, isDefault: makeDefault });
     await customer.save();
     return res.status(201).json({ customer: sanitizeCustomer(customer) });
   } catch (err) {
@@ -602,13 +611,21 @@ router.put('/state', requireCustomer, async (req, res) => {
     }
 
     if (Array.isArray(req.body?.cart)) {
-      customer.cart = req.body.cart
-        .map((item) => ({
-          productId: Number(item.productId),
-          size: String(item.size || 'M').toUpperCase(),
-          qty: Math.max(1, Math.floor(Number(item.qty || 1))),
-        }))
-        .filter((item) => item.productId > 0);
+      const normalizedCart = [];
+      for (const item of req.body.cart) {
+        const productId = Number(item?.productId);
+        const parsedQty = Number(item?.qty);
+        if (!Number.isInteger(productId) || productId <= 0) continue;
+        if (!Number.isInteger(parsedQty) || parsedQty < 1 || parsedQty > 50) {
+          return res.status(400).json({ error: 'Invalid cart item quantity.' });
+        }
+        normalizedCart.push({
+          productId,
+          size: typeof item?.size === 'string' && item.size.trim() ? item.size.trim().toUpperCase() : 'M',
+          qty: parsedQty,
+        });
+      }
+      customer.cart = normalizedCart;
     }
 
     await customer.save();
@@ -626,9 +643,11 @@ router.get('/orders', requireCustomer, async (req, res) => {
       .sort({ createdAt: -1 })
       .limit(100)
       .lean();
-    return res.json(orders);
+    return res.json(orders.map(sanitizeOrderForCustomer));
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({
+      error: process.env.NODE_ENV === 'production' ? 'Internal server error' : err.message,
+    });
   }
 });
 

@@ -21,6 +21,7 @@ import productsRoutes from './routes/products.js';
 import ordersRoutes from './routes/orders.js';
 import newsletterRoutes from './routes/newsletter.js';
 import adminRoutes from './routes/admin.js';
+import shippingRoutes from './routes/shipping.js';
 
 export function createApp() {
   const app = express();
@@ -47,12 +48,14 @@ export function createApp() {
           connectSrc: [
             "'self'",
             'https://accounts.google.com',
+            'https://ik.imagekit.io',
           ],
           imgSrc: [
             "'self'",
             'data:',
             'https://res.cloudinary.com',
             'https://lh3.googleusercontent.com',
+            'https://ik.imagekit.io',
           ],
           styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
           fontSrc: ["'self'", 'https://fonts.gstatic.com'],
@@ -67,14 +70,17 @@ export function createApp() {
   app.use(compression({ threshold: 1024 }));
   const allowedOrigins = process.env.CLIENT_URL
     ? process.env.CLIENT_URL.split(',').map((s) => s.trim()).filter(Boolean)
-    : null;
+    : [];
+  const isProd = process.env.NODE_ENV === 'production';
   app.use(
     cors({
       origin: (origin, callback) => {
-        if (!origin || !allowedOrigins || allowedOrigins.includes(origin)) {
-          return callback(null, true);
-        }
-        return callback(null, false);
+        if (!origin) return callback(null, true);
+        if (!isProd && allowedOrigins.length === 0) return callback(null, true);
+        if (allowedOrigins.includes(origin)) return callback(null, true);
+        const err = new Error('Origin not allowed by CORS');
+        err.status = 403;
+        return callback(err);
       },
       credentials: true,
     })
@@ -100,6 +106,7 @@ export function createApp() {
   app.use('/api/orders', ordersRoutes);
   app.use('/api/newsletter', newsletterRoutes);
   app.use('/api/admin', adminRoutes);
+  app.use('/api/shipping', shippingRoutes);
 
   const clientDist = path.resolve(__dirname, '../../client/dist');
   if (fs.existsSync(clientDist)) {

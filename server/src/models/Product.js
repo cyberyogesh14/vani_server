@@ -47,6 +47,12 @@ const productSchema = new mongoose.Schema(
     },
     hasSizeStock: { type: Boolean, default: false },
     stock: { type: Number, default: 25, min: 0 },
+    weightGrams: { type: Number, default: 500, min: 1 },
+    dimensionsCm: {
+      length: { type: Number, default: 30, min: 1 },
+      width: { type: Number, default: 25, min: 1 },
+      height: { type: Number, default: 5, min: 1 },
+    },
     active: { type: Boolean, default: true },
   },
   { timestamps: true }

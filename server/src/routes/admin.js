@@ -6,6 +6,11 @@ import Subscriber from '../models/Subscriber.js';
 import Customer from '../models/Customer.js';
 import { requireAdmin } from '../middleware/auth.js';
 import { uploadProductImage } from '../utils/cloudinary.js';
+import {
+  getStorePickupSettings,
+  SELF_PICKUP_PIN_CODE,
+  updateStorePickupSettings,
+} from '../config/fulfilment.js';
 
 const router = express.Router();
 
@@ -60,14 +65,22 @@ router.get('/overview', requireAdmin, async (_req, res) => {
       customersCount,
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({
+      error: process.env.NODE_ENV === 'production' ? 'Internal server error' : err.message,
+    });
   }
 });
 
-router.get('/customers', requireAdmin, async (_req, res) => {
+router.get('/customers', requireAdmin, async (req, res) => {
   try {
-    const [customers, idAgg, emailAgg] = await Promise.all([
-      Customer.find().sort({ createdAt: -1 }).limit(500).lean(),
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 500));
+    const hasPage = req.query.page !== undefined;
+    const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
+    const skip = hasPage ? (page - 1) * limit : 0;
+
+    const [customers, totalCustomers, idAgg, emailAgg] = await Promise.all([
+      Customer.find().sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+      Customer.countDocuments(),
       Order.aggregate([
         { $match: { customerId: { $ne: null } } },
         {
@@ -123,9 +136,50 @@ router.get('/customers', requireAdmin, async (_req, res) => {
       };
     });
 
+    const totalPages = Math.max(1, Math.ceil(totalCustomers / limit));
+    res.setHeader('X-Total-Count', String(totalCustomers));
+    res.setHeader('X-Page', String(page));
+    res.setHeader('X-Limit', String(limit));
+    res.setHeader('X-Total-Pages', String(totalPages));
+
+    if (hasPage) {
+      return res.json({ items: enriched, page, limit, total: totalCustomers, totalPages });
+    }
     return res.json(enriched);
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({
+      error: process.env.NODE_ENV === 'production' ? 'Internal server error' : err.message,
+    });
+  }
+});
+
+router.get('/settings', requireAdmin, async (_req, res) => {
+  try {
+    const settings = await getStorePickupSettings();
+    return res.json({
+      ...settings,
+      selfPickupPinCode: SELF_PICKUP_PIN_CODE,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      error: process.env.NODE_ENV === 'production' ? 'Internal server error' : err.message,
+    });
+  }
+});
+
+router.put('/settings', requireAdmin, async (req, res) => {
+  try {
+    const pickupLocation = String(req.body?.pickupLocation || '').trim();
+    if (!pickupLocation) {
+      return res.status(400).json({ error: 'Pickup location is required.' });
+    }
+    const updated = await updateStorePickupSettings(req.body || {});
+    return res.json({
+      ...updated,
+      selfPickupPinCode: SELF_PICKUP_PIN_CODE,
+    });
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
   }
 });
 
