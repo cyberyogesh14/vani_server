@@ -7,9 +7,14 @@ import { restoreOrderStock } from '../utils/productStock.js';
 import { invalidateCachePrefix } from '../utils/cache.js';
 import { sendOrderStatusEmail } from '../utils/mailer.js';
 import {
+  cancelBookMyDocketShipment,
+  checkBookMyDocketHealth,
+  checkBookMyDocketServiceability,
   createBookMyDocketShipment,
   getBookMyDocketConfig,
+  getBookMyDocketWalletBalance,
   isBookMyDocketConfigured,
+  listBookMyDocketPickupAddresses,
   mapBookMyDocketStatusToOrderStatus,
   trackBookMyDocketShipment,
   verifyBookMyDocketWebhookSecret,
@@ -24,15 +29,99 @@ function formatServerError(err, fallback = 'Shipping request failed.') {
   return err?.message || fallback;
 }
 
+function sendShippingError(res, err, fallback) {
+  return res.status(err?.status || 500).json({
+    error: formatServerError(err, fallback),
+    ...(err?.code ? { code: err.code } : {}),
+    ...(err?.requestId ? { requestId: err.requestId } : {}),
+  });
+}
+
 router.get('/status', requireAdmin, (_req, res) => {
   const cfg = getBookMyDocketConfig();
   return res.json({
     provider: 'BookMyDocket',
     configured: isBookMyDocketConfigured(),
     baseUrl: cfg.baseUrl,
+    pickupPincode: cfg.pickupPincode,
+    pickupAddressIdConfigured: Boolean(cfg.pickupAddressId),
     pickupLocation: cfg.pickupLocation,
     selfPickupPinCode: SELF_PICKUP_PIN_CODE,
   });
+});
+
+router.get('/bookmydocket/health', requireAdmin, async (_req, res) => {
+  try {
+    const health = await checkBookMyDocketHealth();
+    return res.json(health);
+  } catch (err) {
+    return sendShippingError(res, err, 'BookMyDocket health check failed.');
+  }
+});
+
+router.get('/bookmydocket/wallet', requireAdmin, async (_req, res) => {
+  try {
+    const wallet = await getBookMyDocketWalletBalance();
+    return res.json(wallet);
+  } catch (err) {
+    return sendShippingError(res, err, 'Failed to fetch BookMyDocket wallet balance.');
+  }
+});
+
+router.get('/bookmydocket/pickup-addresses', requireAdmin, async (_req, res) => {
+  try {
+    const list = await listBookMyDocketPickupAddresses();
+    return res.json(list);
+  } catch (err) {
+    return sendShippingError(res, err, 'Failed to fetch BookMyDocket pickup addresses.');
+  }
+});
+
+router.post('/bookmydocket/check-serviceability', requireAdmin, async (req, res) => {
+  try {
+    const body = req.body || {};
+    let deliveryPincode = body.deliveryPincode ?? body.delivery_pincode;
+    let paymentMode = body.paymentMode ?? body.payment_mode ?? 'prepaid';
+    let shipmentValue = body.shipmentValue ?? body.shipment_value;
+    let weightGrams = body.weightGrams ?? body.weight;
+
+    if (body.orderId) {
+      const order = await Order.findById(body.orderId);
+      if (!order) return res.status(404).json({ error: 'Order not found.' });
+      if (
+        order.fulfilmentMethod === FULFILMENT_METHODS.SELF_PICKUP ||
+        isSelfPickupPinCode(order.pinCode)
+      ) {
+        return res.status(400).json({
+          error: `Serviceability check skipped: Kaithal (${SELF_PICKUP_PIN_CODE}) orders are self-pickup only (₹0 shipping).`,
+          code: 'SELF_PICKUP_ONLY',
+        });
+      }
+      deliveryPincode = deliveryPincode || order.pinCode;
+      paymentMode = order.paymentMethod === 'COD' ? 'cod' : 'prepaid';
+      shipmentValue = shipmentValue ?? order.total;
+      if (!weightGrams && Array.isArray(order.items)) {
+        weightGrams = order.items.reduce(
+          (sum, item) => sum + Math.max(50, Number(item.weightGrams) || 500) * Math.max(1, Number(item.qty) || 1),
+          0
+        );
+      }
+    }
+
+    const result = await checkBookMyDocketServiceability({
+      pickupPincode: body.pickupPincode ?? body.pickup_pincode,
+      deliveryPincode,
+      weightGrams: weightGrams ?? 500,
+      paymentMode,
+      shipmentValue: shipmentValue ?? 1000,
+      lengthCm: body.lengthCm ?? body.length ?? 10,
+      breadthCm: body.breadthCm ?? body.breadth ?? body.widthCm ?? 10,
+      heightCm: body.heightCm ?? body.height ?? 5,
+    });
+    return res.json(result);
+  } catch (err) {
+    return sendShippingError(res, err, 'Serviceability check failed.');
+  }
 });
 
 router.post('/bookmydocket/book/:orderId', requireAdmin, async (req, res) => {
@@ -90,11 +179,42 @@ router.post('/bookmydocket/book/:orderId', requireAdmin, async (req, res) => {
 
     return res.status(201).json({ order, shipment });
   } catch (err) {
-    return res.status(err.status || 500).json({
-      error: formatServerError(err),
-      ...(err.code ? { code: err.code } : {}),
-      ...(err.requestId ? { requestId: err.requestId } : {}),
+    return sendShippingError(res, err, 'Failed to book BookMyDocket shipment.');
+  }
+});
+
+router.post('/bookmydocket/cancel/:orderId', requireAdmin, async (req, res) => {
+  try {
+    const order = await Order.findById(req.params.orderId);
+    if (!order) return res.status(404).json({ error: 'Order not found.' });
+
+    if (
+      order.fulfilmentMethod === FULFILMENT_METHODS.SELF_PICKUP ||
+      isSelfPickupPinCode(order.pinCode)
+    ) {
+      return res.status(400).json({
+        error: 'Self-pickup orders are not managed by BookMyDocket.',
+      });
+    }
+
+    if (!order.awbNumber) {
+      return res.status(400).json({ error: 'This order does not have a booked BookMyDocket AWB.' });
+    }
+
+    const result = await cancelBookMyDocketShipment({
+      awbNumber: order.awbNumber,
+      orderId: order.orderNumber,
+      reason: req.body?.reason,
     });
+
+    order.trackingStatus = result.status || 'cancelled';
+    order.trackingUpdatedAt = new Date();
+    order.bmdRequestId = result.requestId;
+    await order.save();
+
+    return res.json({ order, cancellation: result });
+  } catch (err) {
+    return sendShippingError(res, err, 'Failed to cancel BookMyDocket shipment.');
   }
 });
 
@@ -123,8 +243,11 @@ router.get('/track/:orderId', optionalAdmin, optionalCustomer, async (req, res) 
     }
 
     let liveTracking = null;
-    if (order.awbNumber && isBookMyDocketConfigured()) {
-      liveTracking = await trackBookMyDocketShipment(order.awbNumber);
+    if ((order.awbNumber || order.orderNumber) && order.awbNumber && isBookMyDocketConfigured()) {
+      liveTracking = await trackBookMyDocketShipment({
+        awbNumber: order.awbNumber,
+        orderId: order.orderNumber,
+      });
       if (liveTracking.trackingStatus) {
         order.trackingStatus = liveTracking.trackingStatus;
         order.trackingUpdatedAt = new Date();
@@ -145,7 +268,7 @@ router.get('/track/:orderId', optionalAdmin, optionalCustomer, async (req, res) 
       },
     });
   } catch (err) {
-    return res.status(err.status || 500).json({ error: formatServerError(err) });
+    return sendShippingError(res, err, 'Failed to track shipment.');
   }
 });
 
@@ -214,7 +337,7 @@ router.post('/bookmydocket/webhook', async (req, res) => {
 
     return res.json({ ok: true, orderNumber: order.orderNumber, status: order.status });
   } catch (err) {
-    return res.status(err.status || 500).json({ error: formatServerError(err) });
+    return sendShippingError(res, err, 'Webhook processing failed.');
   }
 });
 
