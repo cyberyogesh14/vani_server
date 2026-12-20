@@ -17,6 +17,8 @@ import { assertSecurityConfig } from './utils/otpPolicy.js';
 import { apiRateLimit, authRateLimit } from './middleware/rateLimit.js';
 import authRoutes from './routes/auth.js';
 import customerAuthRoutes from './routes/customerAuth.js';
+import phoneAuthRoutes from './routes/phoneAuth.js';
+import checkoutOtpRoutes from './routes/checkoutOtp.js';
 import productsRoutes from './routes/products.js';
 import ordersRoutes from './routes/orders.js';
 import newsletterRoutes from './routes/newsletter.js';
@@ -40,15 +42,30 @@ export function createApp() {
           scriptSrc: [
             "'self'",
             'https://accounts.google.com/gsi/client',
+            'https://apis.google.com',
+            'https://www.google.com/recaptcha/',
+            'https://www.gstatic.com/recaptcha/',
+            'https://www.googletagmanager.com',
           ],
           frameSrc: [
             "'self'",
             'https://accounts.google.com',
+            'https://www.google.com/recaptcha/',
+            'https://recaptcha.google.com/recaptcha/',
+            'https://*.firebaseapp.com',
           ],
           connectSrc: [
             "'self'",
             'https://accounts.google.com',
             'https://ik.imagekit.io',
+            'https://identitytoolkit.googleapis.com',
+            'https://securetoken.googleapis.com',
+            'https://www.googleapis.com',
+            'https://www.google.com/recaptcha/',
+            'https://firebaseinstallations.googleapis.com',
+            'https://*.google-analytics.com',
+            'https://*.analytics.google.com',
+            'https://www.googletagmanager.com',
           ],
           imgSrc: [
             "'self'",
@@ -101,7 +118,9 @@ export function createApp() {
 
   app.use('/api', apiRateLimit);
   app.use('/api/auth/customer', authRateLimit, customerAuthRoutes);
+  app.use('/api/auth', authRateLimit, phoneAuthRoutes);
   app.use('/api/auth', authRateLimit, authRoutes);
+  app.use('/api/checkout', authRateLimit, checkoutOtpRoutes);
   app.use('/api/products', productsRoutes);
   app.use('/api/orders', ordersRoutes);
   app.use('/api/newsletter', newsletterRoutes);

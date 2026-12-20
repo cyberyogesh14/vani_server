@@ -123,6 +123,13 @@ export const authRateLimit = createSharedRateLimiter({
   message: 'Too many authentication attempts. Please wait a minute and try again.',
 });
 
+export const firebaseAuthRateLimit = createSharedRateLimiter({
+  prefix: 'fb_auth',
+  windowMs: 60_000,
+  max: Number(process.env.FIREBASE_AUTH_RATE_LIMIT || 15),
+  message: 'Too many phone verification attempts. Please wait a minute and try again.',
+});
+
 export const orderRateLimit = createSharedRateLimiter({
   prefix: 'order',
   windowMs: 60_000,

@@ -63,18 +63,25 @@ function signCustomerToken(customer) {
   );
 }
 
-function attachCustomerSession(res, customer) {
+export function attachCustomerSession(res, customer) {
   const token = signCustomerToken(customer);
   setAuthCookie(res, CUSTOMER_COOKIE_NAME, token, CUSTOMER_SESSION_MS);
   return { customer: sanitizeCustomer(customer) };
 }
 
-function sanitizeCustomer(customer) {
+export function sanitizeCustomer(customer) {
   return {
     id: customer._id,
     name: customer.name,
     email: customer.email,
     phone: customer.phone || '',
+    phoneVerified: Boolean(
+      customer.phoneVerified && customer.phone && (!customer.mobile || customer.phone === customer.mobile)
+    ),
+    mobile: customer.mobile || '',
+    mobileVerified: Boolean(customer.mobileVerified || customer.phoneVerified),
+    firebaseUid: customer.firebaseUid || '',
+    hasPassword: Boolean(customer.passwordHash),
     avatar: customer.avatar || '',
     authProvider: customer.authProvider || 'email',
     isVerified: customer.isVerified,
@@ -502,7 +509,13 @@ router.patch('/profile', requireCustomer, async (req, res) => {
     }
 
     if (req.body?.phone !== undefined) {
-      customer.phone = String(req.body.phone).trim();
+      const nextPhone = String(req.body.phone).trim();
+      if (nextPhone !== customer.phone) {
+        customer.phone = nextPhone;
+        customer.phoneVerified = Boolean(
+          nextPhone && customer.mobileVerified && nextPhone === customer.mobile
+        );
+      }
     }
 
     await customer.save();

@@ -26,9 +26,18 @@ const customerSchema = new mongoose.Schema(
     name: { type: String, required: true, trim: true },
     email: { type: String, required: true, unique: true, trim: true, lowercase: true },
     phone: { type: String, trim: true, default: '' },
+    phoneVerified: { type: Boolean, default: false },
+    mobile: { type: String, trim: true, default: '' },
+    mobileVerified: { type: Boolean, default: false },
+    firebaseUid: { type: String, trim: true, default: '' },
+    passwordHash: { type: String, default: '' },
     googleId: { type: String, trim: true, default: '' },
     avatar: { type: String, trim: true, default: '' },
-    authProvider: { type: String, enum: ['email', 'google', 'both'], default: 'email' },
+    authProvider: {
+      type: String,
+      enum: ['email', 'google', 'both', 'mobile', 'password'],
+      default: 'email',
+    },
     isVerified: { type: Boolean, default: false },
     tokenVersion: { type: Number, default: 0 },
     lastLoginAt: { type: Date, default: null },
@@ -37,6 +46,22 @@ const customerSchema = new mongoose.Schema(
     cart: [savedCartItemSchema],
   },
   { timestamps: true }
+);
+
+customerSchema.index(
+  { mobile: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { mobile: { $type: 'string', $gt: '' } },
+  }
+);
+
+customerSchema.index(
+  { firebaseUid: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { firebaseUid: { $type: 'string', $gt: '' } },
+  }
 );
 
 export default mongoose.model('Customer', customerSchema);

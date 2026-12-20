@@ -2,7 +2,10 @@ import express from 'express';
 import multer from 'multer';
 import Order, { sanitizeOrderForCustomer } from '../models/Order.js';
 import Product from '../models/Product.js';
+import VerifiedFirebaseToken from '../models/VerifiedFirebaseToken.js';
 import { optionalCustomer, requireAdmin } from '../middleware/auth.js';
+import { normalizeIndianMobile } from '../utils/phone.js';
+import { verifyCheckoutVerificationToken } from '../utils/firebaseCheckoutToken.js';
 import { orderRateLimit } from '../middleware/rateLimit.js';
 import { restoreOrderStock } from '../utils/productStock.js';
 import {
@@ -172,6 +175,26 @@ router.post('/', orderRateLimit, optionalCustomer, maybePaymentScreenshotUpload,
 
     const validated = validateOrderDetails(payload);
     const isSelfPickup = validated.fulfilmentMethod === FULFILMENT_METHODS.SELF_PICKUP;
+    const normalizedCheckoutMobile = normalizeIndianMobile(validated.phone);
+
+    const checkoutVerificationToken =
+      typeof body.checkoutVerificationToken === 'string'
+        ? body.checkoutVerificationToken.trim()
+        : '';
+
+    const checkoutProof = verifyCheckoutVerificationToken(checkoutVerificationToken, {
+      expectedPhone: normalizedCheckoutMobile,
+      req,
+    });
+
+    const alreadyUsed = await VerifiedFirebaseToken.findOne({ tokenHash: checkoutProof.jtiHash })
+      .select('_id')
+      .lean();
+    if (alreadyUsed) {
+      return res.status(409).json({
+        error: 'This mobile verification has already been used. Please verify your mobile number again.',
+      });
+    }
 
     let normalizedTxnId = '';
     let screenshot = { url: '', publicId: '' };
@@ -206,6 +229,24 @@ router.post('/', orderRateLimit, optionalCustomer, maybePaymentScreenshotUpload,
       pinCode: validated.pinCode,
     });
     const appliedDeductions = await deductStockAtomic(Product, summary.normalizedItems, summary.requestedStock);
+    try {
+      await VerifiedFirebaseToken.create({
+        tokenHash: checkoutProof.jtiHash,
+        firebaseUid: checkoutProof.firebaseUid,
+        phone: checkoutProof.phone,
+        purpose: 'checkout_proof',
+        expiresAt: checkoutProof.expiresAt,
+      });
+    } catch (consumeErr) {
+      await rollbackStockDeductions(Product, appliedDeductions);
+      if (consumeErr?.code === 11000) {
+        return res.status(409).json({
+          error: 'This mobile verification has already been used. Please verify your mobile number again.',
+        });
+      }
+      throw consumeErr;
+    }
+
     const orderNumber = generateOrderNumber();
 
     let order;
@@ -215,7 +256,7 @@ router.post('/', orderRateLimit, optionalCustomer, maybePaymentScreenshotUpload,
         customerId: req.customer?.sub || null,
         customerName: validated.customerName,
         email: validated.email,
-        phone: validated.phone,
+        phone: normalizedCheckoutMobile,
         pinCode: validated.pinCode,
         fulfilmentMethod: validated.fulfilmentMethod,
         address: validated.address,
@@ -239,6 +280,7 @@ router.post('/', orderRateLimit, optionalCustomer, maybePaymentScreenshotUpload,
         status: 'pending',
       });
     } catch (createErr) {
+      await VerifiedFirebaseToken.deleteOne({ tokenHash: checkoutProof.jtiHash }).catch(() => {});
       await rollbackStockDeductions(Product, appliedDeductions);
       if (createErr?.code === 11000 && clientRequestId && createErr?.keyPattern?.clientRequestId) {
         if (uploadedScreenshotPublicId) {

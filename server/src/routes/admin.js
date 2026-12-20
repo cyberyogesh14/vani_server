@@ -125,6 +125,7 @@ router.get('/customers', requireAdmin, async (req, res) => {
         name: c.name,
         email: c.email,
         phone: c.phone || '',
+        phoneVerified: Boolean(c.phoneVerified || c.mobileVerified),
         avatar: c.avatar || '',
         authProvider: c.authProvider || 'email',
         isVerified: Boolean(c.isVerified),

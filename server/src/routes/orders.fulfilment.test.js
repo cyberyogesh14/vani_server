@@ -8,6 +8,8 @@ import AdminSecurity from '../models/AdminSecurity.js';
 import Customer from '../models/Customer.js';
 import RateLimitBucket from '../models/RateLimitBucket.js';
 import StoreSettings from '../models/StoreSettings.js';
+import VerifiedFirebaseToken from '../models/VerifiedFirebaseToken.js';
+import { signCheckoutVerificationToken } from '../utils/firebaseCheckoutToken.js';
 
 function createQueryChain(result) {
   const chain = {
@@ -102,8 +104,24 @@ async function withMockedServer(fn) {
     rateFindOneAndUpdate: RateLimitBucket.findOneAndUpdate,
     settingsFindOne: StoreSettings.findOne,
     settingsFindOneAndUpdate: StoreSettings.findOneAndUpdate,
+    fbTokenFindOne: VerifiedFirebaseToken.findOne,
+    fbTokenCreate: VerifiedFirebaseToken.create,
+    fbTokenDeleteOne: VerifiedFirebaseToken.deleteOne,
   };
   let savedSettings = null;
+  const usedTokenHashes = new Set();
+  const checkoutProof1 = signCheckoutVerificationToken({
+    phone: '9876543210',
+    firebaseUid: 'fb_uid_1',
+    sessionKey: 'user:cust_1',
+    userId: 'cust_1',
+  });
+  const checkoutProof2 = signCheckoutVerificationToken({
+    phone: '9876543211',
+    firebaseUid: 'fb_uid_2',
+    sessionKey: '',
+    userId: null,
+  });
 
   Order.findOne = (filter = {}) => {
     const found = ordersStore.find((o) => matchesFilter(o, filter)) || null;
@@ -159,6 +177,21 @@ async function withMockedServer(fn) {
     savedSettings = { ...(update.$set || {}) };
     return savedSettings;
   };
+  VerifiedFirebaseToken.findOne = (filter = {}) =>
+    createQueryChain(usedTokenHashes.has(filter.tokenHash) ? { _id: 'used' } : null);
+  VerifiedFirebaseToken.create = async (doc = {}) => {
+    if (usedTokenHashes.has(doc.tokenHash)) {
+      const dupErr = new Error('Duplicate key');
+      dupErr.code = 11000;
+      throw dupErr;
+    }
+    usedTokenHashes.add(doc.tokenHash);
+    return doc;
+  };
+  VerifiedFirebaseToken.deleteOne = async (filter = {}) => {
+    usedTokenHashes.delete(filter.tokenHash);
+    return { acknowledged: true };
+  };
 
   const app = createApp();
   const server = await new Promise((resolve) => {
@@ -177,7 +210,7 @@ async function withMockedServer(fn) {
   );
 
   try {
-    await fn({ baseUrl, ordersStore, adminToken, customerToken });
+    await fn({ baseUrl, ordersStore, adminToken, customerToken, checkoutProof1, checkoutProof2 });
   } finally {
     await new Promise((resolve) => server.close(resolve));
     Order.findOne = originals.orderFindOne;
@@ -193,11 +226,14 @@ async function withMockedServer(fn) {
     RateLimitBucket.findOneAndUpdate = originals.rateFindOneAndUpdate;
     StoreSettings.findOne = originals.settingsFindOne;
     StoreSettings.findOneAndUpdate = originals.settingsFindOneAndUpdate;
+    VerifiedFirebaseToken.findOne = originals.fbTokenFindOne;
+    VerifiedFirebaseToken.create = originals.fbTokenCreate;
+    VerifiedFirebaseToken.deleteOne = originals.fbTokenDeleteOne;
   }
 }
 
 test('PIN-code fulfilment end-to-end scenarios (1 through 10)', async () => {
-  await withMockedServer(async ({ baseUrl, ordersStore, adminToken, customerToken }) => {
+  await withMockedServer(async ({ baseUrl, ordersStore, adminToken, customerToken, checkoutProof1, checkoutProof2 }) => {
     // Seed a legacy order without pinCode / fulfilmentMethod (Scenario 10)
     ordersStore.push({
       _id: 'ord_legacy',
@@ -315,6 +351,7 @@ test('PIN-code fulfilment end-to-end scenarios (1 through 10)', async () => {
           customerName: 'Aisha',
           email: 'aisha@example.com',
           phone: '9876543210',
+          checkoutVerificationToken: checkoutProof1.token,
           pinCode: '136027',
           fulfilmentMethod: 'SELF_PICKUP',
           paymentMethod: 'COD',
@@ -339,6 +376,7 @@ test('PIN-code fulfilment end-to-end scenarios (1 through 10)', async () => {
           customerName: 'Aisha',
           email: 'aisha@example.com',
           phone: '9876543210',
+          checkoutVerificationToken: checkoutProof1.token,
           pinCode: '136027',
           fulfilmentMethod: 'SELF_PICKUP',
           paymentMethod: 'COD',
@@ -358,6 +396,7 @@ test('PIN-code fulfilment end-to-end scenarios (1 through 10)', async () => {
           customerName: 'Meera',
           email: 'meera@example.com',
           phone: '9876543211',
+          checkoutVerificationToken: checkoutProof2.token,
           pinCode: '136026',
           fulfilmentMethod: 'HOME_DELIVERY',
           address: '45 Model Town',
